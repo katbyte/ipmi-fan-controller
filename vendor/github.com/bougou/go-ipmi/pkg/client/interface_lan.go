@@ -95,52 +95,91 @@ func (c *Client) tryMatchIPMILANResponse(recv []byte, wantSeq, wantCmd uint8) (b
 // echoing its sequence number (spec v2.0 §15.9/§15.11), so the response to
 // the request with sequence number wantAck always carries
 // AckedSequenceNumber == wantAck. Asynchronous BMC output may acknowledge an
-// earlier request, so it is preserved for the active stream to process after
-// the pending request completes.
+// earlier request: it does not match and falls through to the receive loop's
+// dispatcher, which delivers it to the active stream in wire order.
 //
 // ACK-only requests (sequence 0h) carry no number for the BMC to echo: it
 // answers with the last accepted data sequence instead (which is non-zero
 // once any keystroke has flowed), so no acked-based filter exists and the
 // first SOL packet on the wire is taken as their response.
 func (c *Client) tryMatchSOLResponse(recv []byte, wantAck uint8) (bool, error) {
-	rmcp := &types.Rmcp{}
-	if err := rmcp.Unpack(recv); err != nil {
-		c.DebugfYellow("drop recv: rmcp unpack failed: %s\n", err)
-		c.DebugBytes("dropped recv (rmcp unpack failed)", recv, 16)
-		return false, nil
-	}
-	if rmcp.Session20 == nil {
-		return false, nil
-	}
-	hdr := rmcp.Session20.SessionHeader20
-	if hdr.PayloadType != types.PayloadTypeSOL {
-		return false, nil
-	}
-	payload := rmcp.Session20.SessionPayload
-	if hdr.PayloadEncrypted {
-		d, err := c.decryptPayload(payload)
-		if err != nil {
-			c.DebugfYellow("drop recv: decrypt SOL payload failed: %s\n", err)
-			return false, nil
-		}
-		payload = d
-	}
-	var sol types.SOLPayloadPacket
-	if err := sol.Unpack(payload); err != nil {
-		c.DebugfYellow("drop recv: SOL payload unpack failed: %s\n", err)
+	sol, err := c.parseInboundSOLPacket(recv)
+	if err != nil {
+		c.DebugfYellow("drop recv: %s\n", err)
 		return false, nil
 	}
 	if wantAck != 0 && sol.AckedSequenceNumber != wantAck {
-		if sol.SequenceNumber != 0 {
-			c.deliverSOLOutput(&types.SOLPayloadResponse{SOLPayloadPacket: sol})
-		}
 		c.DebugfYellow("drop recv: SOL ack mismatch (got ack %d, want ack %d)\n", sol.AckedSequenceNumber, wantAck)
 		return false, nil
 	}
 	return true, nil
 }
 
+// lanCloseContextKey lets only the shutdown operation send CloseSession after
+// normal commands have been stopped.
+type lanCloseContextKey struct{}
+
+// beginLANExchange reserves the LAN command slot and ties the returned context
+// to closeLAN. release drops the slot. CloseSession during shutdown passes a
+// nil closed channel and skips the closed-session check.
+func (c *Client) beginLANExchange(ctx context.Context) (context.Context, func(), error) {
+	closed := c.lanClosed
+	if ctx.Value(lanCloseContextKey{}) == c {
+		closed = nil
+	}
+	select {
+	case c.lanExchange <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, fmt.Errorf("wait for LAN exchange: %w", udpExchangeError(ctx, ctx.Err()))
+	case <-closed:
+		return nil, nil, net.ErrClosed
+	}
+	releaseSlot := func() { <-c.lanExchange }
+
+	select {
+	case <-closed:
+		releaseSlot()
+		return nil, nil, net.ErrClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		releaseSlot()
+		return nil, nil, fmt.Errorf("start LAN exchange: %w", udpExchangeError(ctx, err))
+	}
+	if closed == nil {
+		return ctx, releaseSlot, nil
+	}
+
+	exchangeCtx, cancel := context.WithCancelCause(ctx)
+	c.lock()
+	select {
+	case <-closed:
+		c.unlock()
+		cancel(net.ErrClosed)
+		releaseSlot()
+		return nil, nil, net.ErrClosed
+	default:
+	}
+	// Publish under the same lock as Close: cancellation must also cover time
+	// between UDP attempts, when no transport operation is registered.
+	c.activeLANCancel = cancel
+	c.unlock()
+	return exchangeCtx, func() {
+		c.lock()
+		c.activeLANCancel = nil
+		c.unlock()
+		cancel(nil)
+		releaseSlot()
+	}, nil
+}
+
 func (c *Client) exchangeLAN(ctx context.Context, request types.Request, response types.Response) error {
+	ctx, release, err := c.beginLANExchange(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	c.Debug(">> Command Request", request)
 
 	var wantSeq, wantCmd uint8
@@ -267,6 +306,11 @@ func wrapExchangeLANError(attempts int, applyIPMIMatch bool, wantSeq, wantCmd ui
 // 3. Get Session Challenge
 // 4. Activate Session
 func (c *Client) Connect15(ctx context.Context) error {
+	return c.connectLAN(ctx, c.connect15)
+}
+
+func (c *Client) connect15(ctx context.Context) error {
+	c.v20 = false
 	var (
 		err           error
 		channelNumber uint8 = types.ChannelNumberSelf
@@ -298,15 +342,16 @@ func (c *Client) Connect15(ctx context.Context) error {
 		return fmt.Errorf("SetSessionPrivilegeLevel to (%s) failed, err: %w", c.maxPrivilegeLevel, err)
 	}
 
-	// The Connect context bounds setup. Client.Close owns the established session lifetime.
-	go c.keepSessionAlive(context.WithoutCancel(ctx), DefaultKeepAliveIntervalSec)
-
 	return nil
 
 }
 
 // see 13.15 IPMI v2.0/RMCP+ Session Activation
 func (c *Client) Connect20(ctx context.Context) error {
+	return c.connectLAN(ctx, c.connect20)
+}
+
+func (c *Client) connect20(ctx context.Context) error {
 	var (
 		err           error
 		channelNumber uint8 = types.ChannelNumberSelf
@@ -385,9 +430,6 @@ func (c *Client) Connect20(ctx context.Context) error {
 		return fmt.Errorf("SetSessionPrivilegeLevel to (%s) failed, err: %w", c.maxPrivilegeLevel, err)
 	}
 
-	// The Connect context bounds setup. Client.Close owns the established session lifetime.
-	go c.keepSessionAlive(context.WithoutCancel(ctx), DefaultKeepAliveIntervalSec)
-
 	return nil
 }
 
@@ -395,6 +437,10 @@ func (c *Client) Connect20(ctx context.Context) error {
 // GetChannelAuthenticationCapabilities command, then decide to use v1.5 or v2.0
 // for subsequent requests.
 func (c *Client) ConnectAuto(ctx context.Context) error {
+	return c.connectLAN(ctx, c.connectAuto)
+}
+
+func (c *Client) connectAuto(ctx context.Context) error {
 	var (
 		err error
 
@@ -411,43 +457,205 @@ func (c *Client) ConnectAuto(ctx context.Context) error {
 	}
 	if cap.SupportIPMIv20 {
 		c.v20 = true
-		return c.Connect20(ctx)
+		return c.connect20(ctx)
 	}
 	if cap.SupportIPMIv15 {
-		return c.Connect15(ctx)
+		return c.connect15(ctx)
 	}
 	return fmt.Errorf("client does not support IPMI v1.5 and IPMI v.20")
 }
 
-// closeLAN closes session used in LAN communication.
-func (c *Client) closeLAN(ctx context.Context) error {
-	// close the channel to notify the keepAliveSession goroutine to stop
-	close(c.closedCh)
+// connectLAN owns all setup mutations, including work after the final Exchange.
+// Reconnect joins the old keepalive before changing session state. Close cancels
+// setup and joins it before inspecting that state.
+func (c *Client) connectLAN(ctx context.Context, setup func(context.Context) error) (err error) {
+	c.lock()
+	for {
+		select {
+		case <-c.lanClosed:
+			c.unlock()
+			return net.ErrClosed
+		default:
+		}
+		if ctx.Err() != nil {
+			c.unlock()
+			return udpExchangeError(ctx, ctx.Err())
+		}
+		if done := c.connectDone; done != nil {
+			c.unlock()
+			select {
+			case <-done:
+			case <-c.lanClosed:
+				return net.ErrClosed
+			case <-ctx.Done():
+				return udpExchangeError(ctx, ctx.Err())
+			}
+			c.lock()
+			continue
+		}
+		break
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	c.connectCancel, c.connectDone = cancel, done
+	previousCancel, previousDone := c.keepaliveCancel, c.keepaliveDone
+	c.unlock()
+	defer func() {
+		// Once keepalive is published, Close owns the session even if cancellation
+		// races this return. Do not report failure after successful publication.
+		if err != nil && ctx.Err() != nil {
+			err = setupCancellationError(ctx, err)
+		}
+		c.lock()
+		c.connectCancel, c.connectDone = nil, nil
+		close(done)
+		c.unlock()
+		cancel(nil)
+	}()
 
-	// Closing the network connection must not depend on the BMC replying to
-	// close session, it always needs to be done or we will have a resource leak.
-	// For example a timed-out or unreachable BMC must not leave the socket open.
+	if previousCancel != nil {
+		previousCancel()
+	}
+	if previousDone != nil {
+		select {
+		case <-previousDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := setup(ctx); err != nil {
+		return err
+	}
+	return c.startSessionKeepalive(ctx, DefaultKeepAliveIntervalSec)
+}
+
+// setupCancellationError reports ctx's error and cause without discarding the
+// setup failure, unless err already reports both.
+func setupCancellationError(ctx context.Context, err error) error {
+	if errors.Is(err, ctx.Err()) && errors.Is(err, context.Cause(ctx)) {
+		return err
+	}
+	return errors.Join(udpExchangeError(ctx, ctx.Err()), err)
+}
+
+// closeLAN stops setup and keepalive before ending the session, and releases the
+// socket even when the BMC does not reply. Concurrent callers share one close.
+func (c *Client) closeLAN(ctx context.Context) (closeErr error) {
+	c.lock()
+	if done := c.closeDone; done != nil {
+		c.unlock()
+		select {
+		case <-done:
+			c.lock()
+			err := c.closeErr
+			c.unlock()
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	c.closeDone = make(chan struct{})
+	close(c.lanClosed)
+	cancel, done := c.keepaliveCancel, c.keepaliveDone
+	activeCancel := c.activeLANCancel
+	connectCancel, connectDone := c.connectCancel, c.connectDone
+	c.unlock()
+	defer func() {
+		if err := c.udpClient.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("close UDP connection failed: %w", err))
+		}
+		c.lock()
+		c.closeErr = closeErr
+		close(c.closeDone)
+		c.unlock()
+	}()
+	if connectCancel != nil {
+		connectCancel(net.ErrClosed)
+	}
+	if activeCancel != nil {
+		activeCancel(net.ErrClosed)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if connectDone != nil {
+		select {
+		case <-connectDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	c.lock()
 	var sessionID uint32
+	var sessionActive bool
 	if c.v20 {
 		sessionID = c.session.v20.bmcSessionID
+		sessionActive = c.session.v20.state == types.SessionStateActive
 	} else {
 		sessionID = c.session.v15.sessionID
+		sessionActive = c.session.v15.active
 	}
+	c.unlock()
+	// Connect can fail after activation while setting session privilege level.
+	if sessionActive {
+		closeCtx := context.WithValue(ctx, lanCloseContextKey{}, c)
+		if _, err := c.CloseSession(closeCtx, &app.CloseSessionRequest{SessionID: sessionID}); err != nil {
+			return fmt.Errorf("CloseSession failed: %w", err)
+		}
+	}
+	return nil
+}
 
-	request := &app.CloseSessionRequest{
-		SessionID: sessionID,
+// The setup owner has joined the previous keepalive before calling this method.
+func (c *Client) startSessionKeepalive(ctx context.Context, intervalSec int) error {
+	c.lock()
+	select {
+	case <-c.lanClosed:
+		c.unlock()
+		return net.ErrClosed
+	default:
 	}
-	_, sessionErr := c.CloseSession(ctx, request)
-	if sessionErr != nil {
-		sessionErr = fmt.Errorf("CloseSession failed, err: %w", sessionErr)
+	if ctx.Err() != nil {
+		c.unlock()
+		return udpExchangeError(ctx, ctx.Err())
 	}
+	// The Connect context bounds setup. Close owns the established session lifetime.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	c.keepaliveCancel, c.keepaliveDone = cancel, done
+	c.unlock()
+	go func() {
+		defer close(done)
+		c.keepSessionAlive(ctx, intervalSec)
+	}()
+	return nil
+}
 
-	connectionErr := c.udpClient.Close()
-	if connectionErr != nil {
-		connectionErr = fmt.Errorf("close UDP connection failed, err: %w", connectionErr)
+// sessionProbeLost reports an RMCP+ status that means this session is gone.
+// A completion code is not that: the BMC answered, so the session is alive.
+// A UDP timeout is not that either: the probe already retried, and one miss
+// does not distinguish a blip from an expired session.
+func sessionProbeLost(err error) bool {
+	var status *types.RmcpStatusError
+	if !errors.As(err, &status) {
+		return false
 	}
-
-	return errors.Join(sessionErr, connectionErr)
+	switch status.StatusCode() {
+	case types.RmcpStatusCodeInvalidSessionID, types.RmcpStatusCodeInactiveSessionID:
+		return true
+	default:
+		return false
+	}
 }
 
 // 6.12.15 Session Inactivity Timeouts
@@ -457,13 +665,33 @@ func (c *Client) keepSessionAlive(ctx context.Context, intervalSec int) {
 	defer ticker.Stop()
 
 	c.Debugf("keepSessionAlive started\n")
+	// Consecutive inconclusive misses. Two of them, at the 10s interval,
+	// still land inside a 30s inactivity timeout. One miss does not close:
+	// the probe has already spent its UDP retry budget.
+	var misses int
 	for {
 		select {
 		case <-ticker.C:
 			if _, err := c.GetCurrentSessionInfo(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				c.DebugfRed("keepSessionAlive failed, GetCurrentSessionInfo failed, err: %w", err)
+				var replied *types.ResponseError
+				if errors.As(err, &replied) {
+					misses = 0
+					continue
+				}
+				misses++
+				if !sessionProbeLost(err) && misses < 2 {
+					continue
+				}
+				// closeLAN waits for this goroutine, so Close cannot run inline.
+				go c.Close(context.Background())
+				return
 			}
-		case <-c.closedCh:
+			misses = 0
+		case <-ctx.Done():
 			c.Debugf("got close signal, keepSessionAlive stopped\n")
 			return
 		}

@@ -5,6 +5,8 @@ import (
 	"iter"
 	"math"
 	"strings"
+
+	"github.com/bougou/go-ipmi/pkg/render"
 )
 
 // 42.1
@@ -527,7 +529,7 @@ func (l LinearizationFunc) Apply(x float64) float64 {
 	case LinearizationFunc_E:
 		return math.Pow(math.E, float64(x))
 	case LinearizationFunc_EXP10:
-		return math.Pow10(int(x))
+		return math.Pow(10, x)
 	case LinearizationFunc_EXP2:
 		return math.Exp2(float64(x))
 	case LinearizationFunc_1X:
@@ -966,7 +968,45 @@ func (s *Sensor) String() string {
 		fmt.Sprintf(" Sensor Reading (raw) : %s\n", sensorReadingRawStr) +
 		fmt.Sprintf(" Sensor Value         : %s\n", sensorReadingValueStr) +
 		fmt.Sprintf(" Sensor Status        : %s\n", s.Status()) +
-		fmt.Sprintf(" Sensor Human String  : %s\n", s.HumanStr())
+		fmt.Sprintf(" Sensor Human String  : %s\n", s.HumanStr()) +
+		s.thresholdString()
+}
+
+// thresholdString returns the threshold-related lines for a threshold sensor,
+// mirroring the fields ipmitool's `sensor get` prints. It returns an empty
+// string for non-threshold sensors.
+func (s *Sensor) thresholdString() string {
+	if !s.IsThreshold() {
+		return ""
+	}
+
+	return "" +
+		fmt.Sprintf(" Lower Non-Recoverable : %s\n", s.ThresholdStr(SensorThresholdType_LNR)) +
+		fmt.Sprintf(" Lower Critical        : %s\n", s.ThresholdStr(SensorThresholdType_LCR)) +
+		fmt.Sprintf(" Lower Non-Critical    : %s\n", s.ThresholdStr(SensorThresholdType_LNC)) +
+		fmt.Sprintf(" Upper Non-Critical    : %s\n", s.ThresholdStr(SensorThresholdType_UNC)) +
+		fmt.Sprintf(" Upper Critical        : %s\n", s.ThresholdStr(SensorThresholdType_UCR)) +
+		fmt.Sprintf(" Upper Non-Recoverable : %s\n", s.ThresholdStr(SensorThresholdType_UNR)) +
+		fmt.Sprintf(" Positive Hysteresis   : %s\n", s.hysteresisValueStr(s.Threshold.PositiveHysteresisRaw, s.Threshold.PositiveHysteresis)) +
+		fmt.Sprintf(" Negative Hysteresis   : %s\n", s.hysteresisValueStr(s.Threshold.NegativeHysteresisRaw, s.Threshold.NegativeHysteresis)) +
+		fmt.Sprintf(" Assertions Enabled    : %s\n", strings.Join(s.SupportedThresholdEvents().FilterAssert().Strings(), " ")) +
+		fmt.Sprintf(" Deassertions Enabled  : %s\n", strings.Join(s.SupportedThresholdEvents().FilterDeassert().Strings(), " "))
+}
+
+// SupportedThresholdEvents returns the threshold assertion and deassertion
+// events enabled for this sensor.
+func (s *Sensor) SupportedThresholdEvents() SensorEvents {
+	mask := Mask{Threshold: s.Threshold.Mask}
+	return mask.SupportedThresholdEvents()
+}
+
+// hysteresisValueStr formats a hysteresis value for display, returning
+// "unspecified" when the raw value indicates no hysteresis is configured.
+func (s *Sensor) hysteresisValueStr(raw uint8, value float64) string {
+	if raw == 0x00 || raw == 0xff {
+		return "unspecified"
+	}
+	return fmt.Sprintf("%.3f", value)
 }
 
 func sensorToRow(sensor *Sensor, options ...any) map[string]string {
@@ -1005,6 +1045,10 @@ func sensorToRow(sensor *Sensor, options ...any) map[string]string {
 
 // FormatSensors return a string of table printed for sensors
 func FormatSensors(extended bool, sensors ...*Sensor) string {
+	return FormatSensorsWith(defaultRenderer, extended, sensors...)
+}
+
+func FormatSensorsWith(r render.Renderer, extended bool, sensors ...*Sensor) string {
 	rows := make([]map[string]string, len(sensors))
 
 	for i, sensor := range sensors {
@@ -1014,7 +1058,7 @@ func FormatSensors(extended bool, sensors ...*Sensor) string {
 		}
 	}
 
-	headers := []string{
+	columns := render.Columns(
 		"SDRType",
 		"SensorNumber",
 		"SensorName",
@@ -1028,10 +1072,10 @@ func FormatSensors(extended bool, sensors ...*Sensor) string {
 		"UNC",
 		"UCR",
 		"UNR",
-	}
+	)
 
 	if extended {
-		headers = append(headers, []string{
+		columns = append(columns, render.Columns(
 			"EntityID",
 			"EventReadingType",
 			"AnalogDataFormat",
@@ -1041,42 +1085,41 @@ func FormatSensors(extended bool, sensors ...*Sensor) string {
 			"HasAR",
 			"DiscreteEvents",
 			"HumanStr",
-		}...)
+		)...)
 	}
 
-	return RenderTable(headers, rows)
+	return r.Render(columns, rows)
 }
 
 func FormatSensorsStream(extended bool, seq iter.Seq[*Result[Sensor]]) error {
-	// Add extra "-" prefix and suffix to certain column headers to widen them
-	// for better readability in stream table output. This ensures columns with
-	// longer content (e.g., SensorName, SensorType, threshold values) have
-	// adequate width for proper alignment.
+	return FormatSensorsStreamWith(defaultRenderer, extended, seq)
+}
 
-	headers := []string{
-		"SDRType",
-		"SensorNumber",
-		"--- SensorName ---",
-		"---- SensorType ----",
-		"Reading",
-		"Unit",
-		"Status",
+func FormatSensorsStreamWith(r render.Renderer, extended bool, seq iter.Seq[*Result[Sensor]]) error {
+	columns := []render.Column{
+		{Name: "SDRType"},
+		{Name: "SensorNumber"},
+		{Name: "SensorName", Width: 18},
+		{Name: "SensorType", Width: 20},
+		{Name: "Reading"},
+		{Name: "Unit", Width: 14},
+		{Name: "Status"},
 	}
 	if extended {
-		headers = append(headers, []string{
-			"--- EntityID ---",
-			"--- EventReadingType ---",
-			"AnalogDataFormat",
-			"ReadV",
-			"ScanD",
-			"ReadU",
-			"HasAR",
-			"DiscreteEvents",
-			"--------- HumanStr ---------",
+		columns = append(columns, []render.Column{
+			{Name: "EntityID", Width: 16},
+			{Name: "EventReadingType", Width: 24},
+			{Name: "AnalogDataFormat"},
+			{Name: "ReadV"},
+			{Name: "ScanD"},
+			{Name: "ReadU"},
+			{Name: "HasAR"},
+			{Name: "DiscreteEvents"},
+			{Name: "HumanStr", Width: 28},
 		}...)
 	}
 
-	return formatStream(seq, headers, sensorToRow)
+	return formatStream(r, seq, columns, sensorToRow)
 }
 
 // IsThreshold returns whether the sensor is threshold sensor class or not.
