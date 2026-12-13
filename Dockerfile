@@ -7,7 +7,7 @@
 # how much an address may pull, which a CI runner's shared address runs into; CI builds again
 # from it when the mirror gives nothing.
 ARG GO_VERSION=1.27
-ARG ALPINE_VERSION=3.24
+ARG ALPINE_VERSION=3.25
 ARG REGISTRY=mirror.gcr.io/library
 
 FROM ${REGISTRY}/golang:${GO_VERSION}-alpine AS build
