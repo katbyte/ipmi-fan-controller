@@ -26,7 +26,7 @@ class IpmiFanController < Formula
   homepage "https://github.com/katbyte/ipmi-fan-controller"
   url "https://github.com/katbyte/ipmi-fan-controller/archive/refs/tags/${TAG}.tar.gz"
   sha256 "${SHA256}"
-  license "GPL-3.0-only"
+  license "AGPL-3.0-only"
   head "https://github.com/katbyte/ipmi-fan-controller.git", branch: "main"
 
   depends_on "go" => :build
