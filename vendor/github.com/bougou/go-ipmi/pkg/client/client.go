@@ -32,7 +32,14 @@ const (
 	// OpenBackendPower is a deprecated alias of OpenBackendPowerShell.
 	OpenBackendPower string = open.BackendPowerShell
 
-	DefaultKeepAliveIntervalSec int = 30
+	// Keepalive must land well before the BMC's session inactivity timeout.
+	// The spec default is 60s (Table 6-7), but implementations pick their
+	// own — OpenIPMI's ipmi_sim defaults to 30s (lanserv_ipmi.c
+	// default_session_timeout) and, like many BMCs, does not count SOL
+	// payload packets as session activity: during an idle SOL session the
+	// keepalive is the only IPMI-command traffic. 10s beats even a 30s
+	// timeout with its -3s tolerance.
+	DefaultKeepAliveIntervalSec int = 10
 	DefaultBufferSize           int = 4096
 
 	// https://github.com/ipmitool/ipmitool/blob/IPMITOOL_1_8_19/src/plugins/lanplus/lanplus.h#L68
@@ -79,6 +86,10 @@ type Client struct {
 
 	l sync.Mutex
 
+	// lanExchange serializes packet construction through response parsing. It is
+	// separate from l, which response handlers (including SOL delivery) may acquire.
+	lanExchange chan struct{}
+
 	// fruMaxReadSize is the largest Read FRU Data count that succeeded (or was
 	// negotiated down after C7/C8/CAh). Zero means uninitialized; tryReadFRUData
 	// starts from defaultFRUReadSize and remembers reductions across chunks.
@@ -93,9 +104,16 @@ type Client struct {
 	// Ignored on non-Windows platforms.
 	openBackendPref string
 
-	// closedCh is closed when Client.Close() is called.
-	// used to notify other goroutines that Client is closed.
-	closedCh chan bool
+	// LAN lifecycle state is protected by l. Closing rejects new commands;
+	// closeDone publishes the result to concurrent and repeated Close calls.
+	lanClosed       chan struct{}
+	closeDone       chan struct{}
+	closeErr        error
+	activeLANCancel context.CancelCauseFunc
+	connectCancel   context.CancelCauseFunc
+	connectDone     chan struct{}
+	keepaliveCancel context.CancelFunc
+	keepaliveDone   chan struct{}
 }
 
 func NewOpenClient() (*Client, error) {
@@ -160,7 +178,8 @@ func NewClient(host string, port int, user string, pass string) (*Client, error)
 			},
 		},
 
-		closedCh: make(chan bool),
+		lanClosed:   make(chan struct{}),
+		lanExchange: make(chan struct{}, 1),
 	}
 
 	c.udpClient = &UDPClient{
@@ -203,7 +222,7 @@ func (c *Client) WithTimeout(timeout time.Duration) *Client {
 	c.timeout = timeout
 
 	if c.udpClient != nil {
-		c.udpClient.timeout = timeout
+		c.udpClient.SetTimeout(timeout)
 	}
 	return c
 }
@@ -216,7 +235,7 @@ func (c *Client) WithRetry(retryCount int) *Client {
 func (c *Client) WithBufferSize(bufferSize int) *Client {
 	c.bufferSize = bufferSize
 	if c.udpClient != nil {
-		c.udpClient.bufferSize = bufferSize
+		c.udpClient.SetBufferSize(bufferSize)
 	}
 	return c
 }
@@ -275,11 +294,9 @@ func (c *Client) Connect(ctx context.Context) error {
 		return c.ConnectTool(ctx, devnum)
 
 	case InterfaceLanplus:
-		c.v20 = true
 		return c.Connect20(ctx)
 
 	case InterfaceLan:
-		c.v20 = false
 		return c.Connect15(ctx)
 
 	default:

@@ -2,12 +2,14 @@ package client
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
-	"time"
 
 	"github.com/bougou/go-ipmi/pkg/command/transport"
 	"github.com/bougou/go-ipmi/pkg/types"
@@ -18,9 +20,6 @@ import (
 type SOLActivateOptions struct {
 	// PayloadInstance is the SOL payload instance (1–0x3f). Zero means use default 1.
 	PayloadInstance uint8
-	// PollInterval is how often to send an empty SOL packet to poll for inbound data.
-	// Zero selects a default (100ms).
-	PollInterval time.Duration
 	// OnActivated is called once after Activate Payload (SOL) succeeds and before the session loop.
 	OnActivated func(payloadInstance uint8, in io.Reader, out io.Writer, res *transport.ActivatePayloadResponse)
 	// OnDeactivated is called once after the session loop ends.
@@ -29,7 +28,6 @@ type SOLActivateOptions struct {
 
 const (
 	defaultPayloadInstance = uint8(1)
-	defaultPollInterval    = 100 * time.Millisecond
 
 	//SOLEscapeSequence is the escape sequence to terminate SOL session.
 	// Must be used at the start of a line.
@@ -44,13 +42,6 @@ const (
 	solEscapeTerminator = 'X'
 )
 
-func solActivatePollInterval(opts *SOLActivateOptions) time.Duration {
-	if opts == nil || opts.PollInterval <= 0 {
-		return defaultPollInterval
-	}
-	return opts.PollInterval
-}
-
 func solActivatePayloadInstance(opts *SOLActivateOptions) uint8 {
 	if opts == nil || opts.PayloadInstance == 0 {
 		return defaultPayloadInstance
@@ -59,10 +50,64 @@ func solActivatePayloadInstance(opts *SOLActivateOptions) uint8 {
 }
 
 // SOLPayload exchanges a single SOL payload packet over an active RMCP+ session.
+//
+// Sequence 0h is not acknowledged (§15.11). While a SOL stream is running its
+// receive loop already delivers any console push, so the packet is only sent.
+// With no stream, one read collects a push the BMC sends for queued output;
+// silence from the BMC is success, not a timeout.
 func (c *Client) SOLPayload(ctx context.Context, request *types.SOLPayloadRequest) (response *types.SOLPayloadResponse, err error) {
 	response = &types.SOLPayloadResponse{}
+	if c.Interface != InterfaceLanplus {
+		return nil, fmt.Errorf("SOL payload exchange requires lanplus interface")
+	}
+	if request.SequenceNumber == 0 {
+		err = c.sendSOLAck(ctx, request, response)
+		return
+	}
 	err = c.Exchange(ctx, request, response)
 	return
+}
+
+// sendSOLAck sends a sequence-0h packet on the LAN session. It shares
+// closeLAN's exchange slot, so a closed client cannot dial a new socket.
+func (c *Client) sendSOLAck(ctx context.Context, request *types.SOLPayloadRequest, response *types.SOLPayloadResponse) error {
+	if c.udpClient == nil {
+		return fmt.Errorf("SOL ACK requires a LAN connection")
+	}
+	ctx, release, err := c.beginLANExchange(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	c.lock()
+	streaming := c.activeSOLStream != nil
+	c.unlock()
+
+	rmcp, err := c.BuildRmcpRequest(ctx, request)
+	if err != nil {
+		return err
+	}
+	sent := rmcp.Pack()
+	if streaming {
+		return c.udpClient.Send(ctx, bytes.NewReader(sent))
+	}
+
+	recv, err := c.udpClient.ExchangeUntilMatch(ctx, bytes.NewReader(sent), func(p []byte) (bool, error) {
+		return c.tryMatchSOLResponse(p, 0)
+	})
+	if err != nil {
+		if ctx.Err() == nil && (errors.Is(err, errNoDatagramMatched) || isNetTimeout(err)) {
+			return nil
+		}
+		return err
+	}
+	return c.ParseRmcpResponse(ctx, recv, request.Command(), response)
+}
+
+func isNetTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // SOLActivate activates the SOL payload and runs an interactive session.
@@ -76,7 +121,6 @@ func (c *Client) SOLActivate(ctx context.Context, in io.Reader, out io.Writer, o
 	}
 
 	payloadInstance := solActivatePayloadInstance(opts)
-	pollEvery := solActivatePollInterval(opts)
 
 	useDefaultActivated := opts.OnActivated == nil
 	useDefaultDeactivated := opts.OnDeactivated == nil
@@ -102,9 +146,18 @@ func (c *Client) SOLActivate(ctx context.Context, in io.Reader, out io.Writer, o
 		}
 	}
 
+	// Table 24-2: ask for encrypted and authenticated SOL data only when
+	// this session negotiated them. Requesting encryption the suite does
+	// not have is 83h, not a no-op (suites 1, 2, 15, 16).
+	c.lock()
+	wantEnc := c.session.v20.cryptAlg != types.CryptAlg_None
+	wantAuth := c.session.v20.integrityAlg != types.IntegrityAlg_None
+	c.unlock()
 	activatePayloadResponse, err := c.ActivatePayload(ctx, &transport.ActivatePayloadRequest{
-		PayloadType:     types.PayloadTypeSOL,
-		PayloadInstance: payloadInstance,
+		PayloadType:          types.PayloadTypeSOL,
+		PayloadInstance:      payloadInstance,
+		EnableEncryption:     wantEnc,
+		EnableAuthentication: wantAuth,
 	})
 	if err != nil {
 		return err
@@ -128,7 +181,7 @@ func (c *Client) SOLActivate(ctx context.Context, in io.Reader, out io.Writer, o
 	signal.Notify(sigCh, os.Interrupt)
 	defer signal.Stop(sigCh)
 
-	return c.runSOLStream(ctx, newSOLEscapeReader(in), out, pollEvery, sigCh)
+	return c.runSOLStream(ctx, newSOLEscapeReader(in), out, sigCh)
 }
 
 type solEscapeReader struct {
