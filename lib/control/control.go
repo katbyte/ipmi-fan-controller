@@ -822,11 +822,12 @@ func (c *Controller) publish(now time.Time, decided map[string]decision, followe
 				}
 			}
 		}
+		// copies, as the next round sets the seat's own while the page reads these
 		if s.setKnown {
-			zs.Set = &s.set
+			zs.Set = new(s.set)
 		}
 		if s.foundKnown {
-			zs.Found = &s.found
+			zs.Found = new(s.found)
 		}
 		if h, ok := holds[z.Name]; ok {
 			zs.Hold = &h
