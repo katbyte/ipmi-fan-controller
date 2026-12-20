@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (2026-12-19)
 
 The first release: a server's or a disk shelf's fans set through its BMC, from the temperatures of its disks and CPUs.
 
