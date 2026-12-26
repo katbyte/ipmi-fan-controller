@@ -32,7 +32,7 @@ TYPOS=$(TOOLS_BIN)/typos
 YAMLLINT=$(TOOLS_BIN)/yamllint
 ZIZMOR=$(TOOLS_BIN)/zizmor
 
-# golangci-lint with the azproviderlint module plugin compiled in (.tools/.custom-gcl.yml);
+# golangci-lint with the azproviderlint and deadcode module plugins compiled in (.tools/.custom-gcl.yml);
 # lint runs use this binary, the plain go.mod one exists to bootstrap `golangci-lint custom`
 GOLANGCI_LINT_MODULES=$(TOOLS_BIN)/golangci-with-modules
 
@@ -126,7 +126,7 @@ goimports: $(GOLANGCI_LINT) ## Fix imports with golangci-lint (goimports)
 # markdown checked by markdownlint: every .md the repo owns
 MARKDOWN_INPUTS='*.md' 'docs/**/*.md' '.github/**/*.md'
 
-lint: $(GOLANGCI_LINT_MODULES) ## Check source code with the golangci linters (incl. azproviderlint)
+lint: $(GOLANGCI_LINT_MODULES) ## Check source code with the golangci linters (incl. azproviderlint and deadcode)
 	@echo "==> Checking source code against linters..."
 	$(GOLANGCI_LINT_MODULES) run ./...
 

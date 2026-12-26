@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ./.go-version
-      # build the custom binary (golangci-lint + azproviderlint plugin, versions pinned in
+      # build the custom binary (golangci-lint + the azproviderlint and deadcode plugins, versions pinned in
       # .tools/.custom-gcl.yml) so CI and make use the same binary, then hand it to the action
       # as `golangci-lint` (install-mode: none) which still provides caching and annotations
       - name: Build golangci-lint with plugins from .tools
