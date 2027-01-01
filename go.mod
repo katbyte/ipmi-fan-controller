@@ -3,7 +3,7 @@ module github.com/katbyte/ipmi-fan-controller
 go 1.27.0
 
 require (
-	github.com/bougou/go-ipmi v0.9.2
+	github.com/bougou/go-ipmi v0.9.3
 	github.com/gookit/color v1.6.3
 	github.com/katbyte/go-kt v0.12.1
 	github.com/spf13/cobra v1.10.2
