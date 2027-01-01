@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/bougou/go-ipmi/pkg/crypto"
@@ -16,18 +17,13 @@ func (c *Client) OpenSession(ctx context.Context) (response *rmcpplus.OpenSessio
 	if !ok {
 		return nil, fmt.Errorf("not valid cipher suite id: %#02x", cipherSuiteID)
 	}
-	c.session.v20.requestedAuthAlg = authAlg
-	c.session.v20.requestedIntegrityAlg = integrityAlg
-	c.session.v20.requestedEncryptAlg = cryptAlg
 
-	// Choose our session ID for easy recognition in the packet dump
-	var remoteConsoleSessionID uint32 = 0xa0a1a2a3
+	// The BMC addresses its packets to this ID. On suites without integrity
+	// it is all that ties a packet to the session, so it must not be
+	// guessable. Zero means no session (v2.0§13.6).
+	remoteConsoleSessionID := randomSessionID()
 
-	authPayload, integPayload, cryptPayload := rmcpplus.NewAlgorithmPayloads(
-		c.session.v20.requestedAuthAlg,
-		c.session.v20.requestedIntegrityAlg,
-		c.session.v20.requestedEncryptAlg,
-	)
+	authPayload, integPayload, cryptPayload := rmcpplus.NewAlgorithmPayloads(authAlg, integrityAlg, cryptAlg)
 
 	request := &rmcpplus.OpenSessionRequest{
 		MessageTag:                     0x00,
@@ -53,15 +49,42 @@ func (c *Client) OpenSession(ctx context.Context) (response *rmcpplus.OpenSessio
 		return response, types.NewRmcpStatusError(response.RmcpStatusCode)
 	}
 
-	c.session.v20.state = types.SessionStateOpenSessionReceived
+	if response.RemoteConsoleSessionID != remoteConsoleSessionID {
+		return response, fmt.Errorf("open session remote console session ID mismatch: sent %#08x, received %#08x", remoteConsoleSessionID, response.RemoteConsoleSessionID)
+	}
+	if types.AuthAlg(response.AuthAlg) != authAlg {
+		return response, fmt.Errorf("open session authentication algorithm mismatch: requested %#02x, received %#02x", uint8(authAlg), response.AuthAlg)
+	}
+	if types.IntegrityAlg(response.IntegrityAlg) != integrityAlg {
+		return response, fmt.Errorf("open session integrity algorithm mismatch: requested %#02x, received %#02x", uint8(integrityAlg), response.IntegrityAlg)
+	}
+	if types.CryptAlg(response.CryptAlg) != cryptAlg {
+		return response, fmt.Errorf("open session confidentiality algorithm mismatch: requested %#02x, received %#02x", uint8(cryptAlg), response.CryptAlg)
+	}
 
-	c.session.v20.authAlg = types.AuthAlg(response.AuthAlg)
-	c.session.v20.integrityAlg = types.IntegrityAlg(response.IntegrityAlg)
-	c.session.v20.cryptAlg = types.CryptAlg(response.CryptAlg)
+	c.session.v20.authAlg = authAlg
+	c.session.v20.integrityAlg = integrityAlg
+	c.session.v20.cryptAlg = cryptAlg
 	c.session.v20.consoleSessionID = response.RemoteConsoleSessionID
 	c.session.v20.bmcSessionID = response.ManagedSystemSessionID
+	c.session.v20.state = types.SessionStateOpenSessionReceived
 
-	return
+	return response, nil
+}
+
+func randomSessionID() uint32 {
+	for {
+		if id := binary.LittleEndian.Uint32(crypto.RandomBytes(4)); id != 0 {
+			return id
+		}
+	}
+}
+
+func rakpAuthCodeMatches(alg types.AuthAlg, computed, received []byte) bool {
+	if alg == types.AuthAlg_None {
+		return len(computed) == 0 && len(received) == 0
+	}
+	return isByteSliceEqual(computed, received)
 }
 
 // ValidateRAKP2 validates RAKP Message 2 returned by BMC.
@@ -81,7 +104,7 @@ func (c *Client) ValidateRAKP2(ctx context.Context, rakp2 *rmcpplus.RAKPMessage2
 
 	c.DebugBytes("rakp2 returned auth code", rakp2.KeyExchangeAuthenticationCode, 16)
 
-	if !isByteSliceEqual(authcode, rakp2.KeyExchangeAuthenticationCode) {
+	if !rakpAuthCodeMatches(c.session.v20.authAlg, authcode, rakp2.KeyExchangeAuthenticationCode) {
 		return false, fmt.Errorf("RAKP2 authentication code mismatch: %w", ErrRAKPAuthentication)
 	}
 	return true, nil
@@ -199,7 +222,7 @@ func (c *Client) ValidateRAKP4(ctx context.Context, response *rmcpplus.RAKPMessa
 	c.DebugBytes("rakp4 console computed authcode", authCode, 16)
 	c.DebugBytes("rakp4 bmc returned authcode", response.IntegrityCheckValue, 16)
 
-	if !isByteSliceEqual(response.IntegrityCheckValue, authCode) {
+	if !rakpAuthCodeMatches(c.session.v20.authAlg, authCode, response.IntegrityCheckValue) {
 		return false, fmt.Errorf("RAKP4 integrity check value does not match: %w", ErrRAKPAuthentication)
 	}
 	return true, nil
