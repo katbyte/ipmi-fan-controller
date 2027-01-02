@@ -28,3 +28,5 @@ decorder = "decorder"
 importas = "importas"
 # a setting mistyped on purpose, in the tests and the comment that says why mistyped settings are refused
 flor = "flor"
+# the file a release's build record is published in
+intoto = "intoto"

@@ -32,6 +32,13 @@ brew install katbyte/tap/ipmi-fan-controller               # Homebrew
 
 or a ready-built program from the [releases](https://github.com/katbyte/ipmi-fan-controller/releases/latest). It runs on Linux, where the disks are. The macOS build can only check BMCs on the network: the machine's own temperatures are Linux's.
 
+Every release after 0.1.0 is signed with cosign and carries a record of how it was built. To check a download, or the image:
+
+```bash
+gh attestation verify ipmi-fan-controller_*_linux_amd64.tar.gz --repo katbyte/ipmi-fan-controller
+gh attestation verify oci://ghcr.io/katbyte/ipmi-fan-controller:latest --repo katbyte/ipmi-fan-controller
+```
+
 It needs nothing else: no ipmitool, and no C library. It talks IPMI itself, to the machine's own BMC through Linux's IPMI driver (`/dev/ipmi0`) and to any other over the network.
 
 ## Quick start

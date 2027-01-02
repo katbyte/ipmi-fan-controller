@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Releases are signed**, with a record of how each download and the image were built. The README shows how to check one.
+- **A release needs a signed tag.** One made without `git tag -s` stops before anything is built.
+
 ## 0.1.0 (2026-12-19)
 
 The first release: a server's or a disk shelf's fans set through its BMC, from the temperatures of its disks and CPUs.
